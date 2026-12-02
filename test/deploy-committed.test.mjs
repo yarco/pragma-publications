@@ -92,6 +92,34 @@ test("Workers Builds uses locked Wrangler without a local OAuth profile", async 
   assert.doesNotMatch(result.stdout + result.stderr, /dummy-build-secret|dummy-query-secret|github\.com/);
 });
 
+test("REGRESSION: deploy-hook build stamps the real Git SHA even when WORKERS_CI_COMMIT_SHA is a branch name", async (t) => {
+  const { repo, bin } = await makeDeployRepo(t);
+  await fs.rm(path.join(bin, "wrangler-as"));
+  const head = git(repo, "rev-parse", "HEAD");
+  const result = runDeploy(repo, bin, {
+    WORKERS_CI: "1",
+    WORKERS_CI_BRANCH: "main",
+    WORKERS_CI_COMMIT_SHA: "main",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes(`--tag\ngit-${head}\n`));
+  assert.ok(result.stdout.includes(`--message\npragma-publications@${head} (main, Workers Builds)\n`));
+  assert.doesNotMatch(result.stdout, /git-main|pragma-publications@main/);
+});
+
+test("CI deploy refuses a full WORKERS_CI_COMMIT_SHA that disagrees with HEAD", async (t) => {
+  const { repo, bin } = await makeDeployRepo(t);
+  await fs.rm(path.join(bin, "wrangler-as"));
+  const wrongSha = "0".repeat(40);
+  const result = runDeploy(repo, bin, {
+    WORKERS_CI: "1",
+    WORKERS_CI_BRANCH: "main",
+    WORKERS_CI_COMMIT_SHA: wrongSha,
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /refusing mismatched CI checkout/);
+});
+
 test("deploy still rejects source changes", async (t) => {
   const { repo, bin } = await makeDeployRepo(t);
   await fs.writeFile(path.join(repo, "source.mjs"), "export const value = 2;\n");

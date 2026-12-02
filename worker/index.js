@@ -48,7 +48,44 @@ export const CRON = '30 2 * * *';
 const SCHEDULES_URL = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/scripts/${SCRIPT_NAME}/schedules`;
 const SCHEDULE_PROPAGATION_MS = 15 * 60 * 1000;
 const CLOCK_SKEW_MS = 60 * 1000;
+const SCHEDULES_TIMEOUT_MS = 15_000;
 const DEPLOY_HOOK_TIMEOUT_MS = 30_000;
+const DEPLOY_HOOK_RETRIES = 3;
+const DEPLOY_HOOK_BACKOFF_MS = 10_000;
+const MONITOR_PING_TIMEOUT_MS = 10_000;
+const MONITOR_PING_RETRIES = 2;
+const MONITOR_PING_BACKOFF_MS = 1_000;
+const MONITOR_PING_MAX_CHARS = 1_500;
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const isRetryableStatus = status => status === 429 || status >= 500;
+const isTimeoutError = error => error?.name === 'TimeoutError' || error?.name === 'AbortError';
+
+const boundText = (text, maxChars = MONITOR_PING_MAX_CHARS) => {
+    const value = String(text ?? '');
+    return value.length <= maxChars ? value : `${value.slice(0, maxChars - 1)}…`;
+};
+
+function sanitizeErrorMessage(error, env = {}) {
+    let message = String(error?.message ?? error ?? 'unknown error');
+    const secrets = [...new Set([
+        env.DEPLOY_HOOK_URL,
+        normalizeBase(env.DEPLOY_HOOK_URL),
+        env.HEALTHCHECKS_PING_URL,
+        freshnessBase(env),
+        env.HEARTBEAT_PING_URL,
+        heartbeatBase(env),
+        env.RECOVERY_TOKEN,
+        env.CLOUDFLARE_SCHEDULE_TOKEN,
+        env.baseUrl,
+        normalizeBase(env.baseUrl)
+    ].filter(value => typeof value === 'string' && value.length > 0))]
+        .sort((left, right) => right.length - left.length);
+    for (const secret of secrets) {
+        message = message.replaceAll(secret, '[redacted]');
+    }
+    return boundText(message);
+}
 
 export const freshnessBase = env => normalizeBase(env.HEALTHCHECKS_PING_URL);
 export const heartbeatBase = env => normalizeBase(env.HEARTBEAT_PING_URL);
@@ -56,8 +93,13 @@ export const heartbeatBase = env => normalizeBase(env.HEARTBEAT_PING_URL);
 export async function ping(baseUrl, {
     suffix = '',
     runId = null,
+    body = null,
     label = 'healthchecks',
-    fetchImpl = fetch
+    fetchImpl = fetch,
+    timeoutMs = MONITOR_PING_TIMEOUT_MS,
+    retries = MONITOR_PING_RETRIES,
+    backoffMs = MONITOR_PING_BACKOFF_MS,
+    sleepImpl = sleep
 } = {}) {
     if (!baseUrl) {
         console.warn(`[scheduler] ${label} ping URL is not configured`);
@@ -67,12 +109,37 @@ export async function ping(baseUrl, {
     const url = runId
         ? `${baseUrl}${suffix}?rid=${encodeURIComponent(runId)}`
         : `${baseUrl}${suffix}`;
+    const hasBody = body != null && String(body).length > 0;
+    const textBody = hasBody ? boundText(body) : null;
+    const attempts = Math.max(1, retries);
+    let lastError;
 
-    const response = await fetchImpl(url, { method: 'GET' });
-    if (!response.ok) {
-        throw new Error(`Healthchecks.io returned HTTP ${response.status}`);
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        let retryable = true;
+        try {
+            const init = {
+                method: hasBody ? 'POST' : 'GET',
+                signal: AbortSignal.timeout(timeoutMs)
+            };
+            if (hasBody) {
+                init.headers = { 'Content-Type': 'text/plain; charset=utf-8' };
+                init.body = textBody;
+            }
+            const response = await fetchImpl(url, init);
+            if (response.ok) return true;
+            lastError = new Error(`Healthchecks.io returned HTTP ${response.status}`);
+            retryable = isRetryableStatus(response.status);
+        } catch (error) {
+            lastError = isTimeoutError(error)
+                ? new Error(`Healthchecks.io timed out after ${timeoutMs}ms`)
+                : error;
+        }
+
+        if (!retryable || attempt === attempts) break;
+        if (backoffMs > 0) await sleepImpl(backoffMs * attempt);
     }
-    return true;
+
+    throw lastError ?? new Error('Healthchecks.io ping failed');
 }
 
 /** Reporting must never mask the condition being reported. */
@@ -81,35 +148,80 @@ async function pingQuietly(baseUrl, options) {
         return await ping(baseUrl, options);
     } catch (error) {
         console.error(
-            `[scheduler] ${options.label ?? 'healthchecks'} ping failed: ${error.message}`
+            `[scheduler] ${options.label ?? 'healthchecks'} ping failed: ${sanitizeErrorMessage(error, { baseUrl })}`
         );
         return false;
     }
 }
 
-export async function triggerBuild(env, fetchImpl = fetch) {
+export async function triggerBuild(env, fetchImpl = fetch, {
+    retries = DEPLOY_HOOK_RETRIES,
+    backoffMs = DEPLOY_HOOK_BACKOFF_MS,
+    timeoutMs = DEPLOY_HOOK_TIMEOUT_MS,
+    sleepImpl = sleep
+} = {}) {
     if (!env.DEPLOY_HOOK_URL) {
         throw new Error('DEPLOY_HOOK_URL is not configured');
     }
 
-    const response = await fetchImpl(env.DEPLOY_HOOK_URL, {
-        method: 'POST',
-        signal: AbortSignal.timeout(DEPLOY_HOOK_TIMEOUT_MS)
-    });
-    if (!response.ok) {
-        throw new Error(`Workers deploy hook returned HTTP ${response.status}`);
+    const attempts = Math.max(1, retries);
+    let lastError;
+
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        let retryable = true;
+
+        try {
+            const response = await fetchImpl(env.DEPLOY_HOOK_URL, {
+                method: 'POST',
+                signal: AbortSignal.timeout(timeoutMs)
+            });
+            if (!response.ok) {
+                lastError = new Error(`Workers deploy hook returned HTTP ${response.status}`);
+                retryable = isRetryableStatus(response.status);
+            } else {
+                let body;
+                try {
+                    body = await response.json();
+                } catch {
+                    // Never retry after a 2xx response: a build may already be queued.
+                    throw Object.assign(
+                        new Error('Workers deploy hook returned non-JSON response'),
+                        { retryable: false }
+                    );
+                }
+                const buildUuid = body?.result?.build_uuid;
+                if (typeof buildUuid !== 'string' || !buildUuid) {
+                    throw Object.assign(
+                        new Error('Workers deploy hook returned no build UUID'),
+                        { retryable: false }
+                    );
+                }
+
+                console.log(
+                    `[scheduler] Workers build ${buildUuid} accepted with HTTP ${response.status}`
+                    + (attempt > 1 ? ` (attempt ${attempt}/${attempts})` : '')
+                );
+                return buildUuid;
+            }
+        } catch (error) {
+            if (error?.retryable === false) {
+                throw error;
+            }
+            lastError = isTimeoutError(error)
+                ? new Error(`Workers deploy hook timed out after ${timeoutMs}ms`)
+                : error;
+        }
+
+        if (!retryable || attempt === attempts) break;
+        const delayMs = backoffMs * attempt;
+        console.warn(
+            `[scheduler] deploy hook attempt ${attempt}/${attempts} failed: `
+            + `${sanitizeErrorMessage(lastError, env)}; retrying in ${delayMs}ms`
+        );
+        if (delayMs > 0) await sleepImpl(delayMs);
     }
 
-    const body = await response.json();
-    const buildUuid = body?.result?.build_uuid;
-    if (typeof buildUuid !== 'string' || !buildUuid) {
-        throw new Error('Workers deploy hook returned no build UUID');
-    }
-
-    console.log(
-        `[scheduler] Workers build ${buildUuid} accepted with HTTP ${response.status}`
-    );
-    return buildUuid;
+    throw lastError ?? new Error('Workers deploy hook failed');
 }
 
 async function authorized(req, env) {
@@ -145,7 +257,10 @@ export async function rearmCron(env, fetchImpl = fetch, now = Date.now()) {
     if (!env.CLOUDFLARE_SCHEDULE_TOKEN) throw new Error('CLOUDFLARE_SCHEDULE_TOKEN is not configured');
     const headers = { authorization: `Bearer ${env.CLOUDFLARE_SCHEDULE_TOKEN}` };
     try {
-        const currentResponse = await fetchImpl(SCHEDULES_URL, { headers });
+        const currentResponse = await fetchImpl(SCHEDULES_URL, {
+            headers,
+            signal: AbortSignal.timeout(SCHEDULES_TIMEOUT_MS)
+        });
         const current = await parseScheduleResponse(currentResponse);
         const schedules = current?.result?.schedules ?? [];
         const modified = Date.parse(schedules[0]?.modified_on ?? '');
@@ -161,7 +276,8 @@ export async function rearmCron(env, fetchImpl = fetch, now = Date.now()) {
     const response = await fetchImpl(SCHEDULES_URL, {
         method: 'PUT',
         headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify([{ cron: CRON }])
+        body: JSON.stringify([{ cron: CRON }]),
+        signal: AbortSignal.timeout(SCHEDULES_TIMEOUT_MS)
     });
     const result = await parseScheduleResponse(response);
     const schedules = result?.result?.schedules ?? [];
@@ -173,24 +289,41 @@ export async function rearmCron(env, fetchImpl = fetch, now = Date.now()) {
     return true;
 }
 
-/** Healthchecks DOWN webhook. Repair the clock and run one bounded catch-up.
- * The deploy hook/build gate make a repeated same-commit build safe; returning
- * non-2xx on hook failure lets Healthchecks retry the recovery webhook. */
-export async function recover(env, fetchImpl = fetch) {
-    await rearmCron(env, fetchImpl);
-    return runDaily(env, fetchImpl);
+function buildSchedulerFailureBody(error, env) {
+    return boundText([
+        'stage=scheduler',
+        'reason=deploy hook failed',
+        `detail=${sanitizeErrorMessage(error, env)}`
+    ].join('\n'));
 }
 
-export async function runDaily(env, fetchImpl = fetch) {
+/** Healthchecks DOWN webhook. Repair the clock and run one bounded catch-up.
+ * The deploy hook/build gate make a repeated same-commit build safe; returning
+ * non-2xx on hook failure lets Healthchecks retry the recovery webhook without
+ * exhausting its HTTP timeout inside the Worker. */
+export async function recover(env, fetchImpl = fetch, options = {}) {
+    await rearmCron(env, fetchImpl, options.now);
+    return runDaily(env, fetchImpl, { retries: 1, ...options });
+}
+
+export async function runDaily(env, fetchImpl = fetch, options = {}) {
+    const pingOptions = {
+        fetchImpl,
+        ...(options.pingRetries !== undefined ? { retries: options.pingRetries } : {}),
+        ...(options.pingBackoffMs !== undefined ? { backoffMs: options.pingBackoffMs } : {}),
+        ...(options.pingTimeoutMs !== undefined ? { timeoutMs: options.pingTimeoutMs } : {}),
+        ...(options.sleepImpl !== undefined ? { sleepImpl: options.sleepImpl } : {})
+    };
+
     try {
-        const buildUuid = await triggerBuild(env, fetchImpl);
+        const buildUuid = await triggerBuild(env, fetchImpl, options);
 
         // The scheduler did its whole job: the build is queued. Success here is
         // about the scheduler, not about the publication data.
         await pingQuietly(heartbeatBase(env), {
             runId: buildUuid,
             label: 'heartbeat',
-            fetchImpl
+            ...pingOptions
         });
 
         // Status-neutral breadcrumb on the freshness check. Without it, a run
@@ -200,23 +333,27 @@ export async function runDaily(env, fetchImpl = fetch) {
             suffix: '/log',
             runId: buildUuid,
             label: 'freshness log',
-            fetchImpl
+            ...pingOptions
         });
 
         return buildUuid;
     } catch (error) {
         // An unreachable or rejecting deploy hook is an infrastructure fault,
         // not the flaky upstream the tolerance window exists for. Fail the
-        // heartbeat immediately; leave the freshness deadline alone.
+        // heartbeat immediately with a sanitized diagnostic body; leave the
+        // freshness deadline alone.
+        const body = buildSchedulerFailureBody(error, env);
         await pingQuietly(heartbeatBase(env), {
             suffix: '/fail',
+            body,
             label: 'heartbeat',
-            fetchImpl
+            ...pingOptions
         });
         await pingQuietly(freshnessBase(env), {
             suffix: '/log',
+            body,
             label: 'freshness log',
-            fetchImpl
+            ...pingOptions
         });
         throw error;
     }
@@ -239,8 +376,9 @@ export default {
                 const buildUuid = await recover(env);
                 return Response.json({ recovered: true, cron: CRON, build: buildUuid });
             } catch (error) {
-                console.error(`[scheduler] recovery failed: ${error.message}`);
-                return Response.json({ recovered: false, error: error.message }, { status: 502 });
+                const message = sanitizeErrorMessage(error, env);
+                console.error(`[scheduler] recovery failed: ${message}`);
+                return Response.json({ recovered: false, error: message }, { status: 502 });
             }
         }
         return new Response(null, { status: 404 });

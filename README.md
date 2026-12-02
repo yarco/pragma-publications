@@ -78,19 +78,23 @@ first deployment, when nothing is published yet.
 2. Cloudflare Workers Builds installs from `package-lock.json`, runs
    `npm run build`, then `npm run deploy:production`.
 3. The deployed Worker serves `dist/` as free static assets. Its nightly Cron
-   Trigger POSTs a secret deploy hook, ping the heartbeat check, and write a
+   Trigger POSTs a secret deploy hook (with bounded retries on transient
+   `429`/`5xx`/transport faults), pings the heartbeat check, and writes a
    status-neutral breadcrumb to the freshness check. The hook response's build
    UUID correlates every event for that run.
-4. The Workers Builds deploy command sends the freshness success ping only after
-   `wrangler deploy` finishes. A failed generation/build/deploy never sends success, so the
-   freshness check pages 6 h after the missed nightly slot.
+4. The Workers Builds deploy command sends the freshness success ping (with
+   bounded transient retries) only after `wrangler deploy` finishes. A failed
+   generation/build/deploy never sends success, so the freshness check pages
+   6 h after the missed nightly slot.
 5. The committed deploy helper refuses any working-tree change, an off-`main`
    checkout, or an unpushed commit. The three generated `dist/` outputs are
    gitignored, so a fresh build never dirties the tree, while anything else
    appearing under `dist/` is an untracked file and blocks the deploy. The
-   helper also enables Wrangler strict mode and stamps the exact Git SHA into
-   Cloudflare's immutable version metadata. The message names the project, not
-   the Git remote URL: Workers Builds can put a temporary credential in that URL.
+   helper also enables Wrangler strict mode and stamps the exact 40-char Git
+   SHA from `git rev-parse HEAD` into Cloudflare's immutable version metadata
+   (even on deploy-hook builds where `WORKERS_CI_COMMIT_SHA` is the branch
+   name). The message names the project, not the Git remote URL: Workers Builds
+   can put a temporary credential in that URL.
 
 This is one production runtime, one source repository, and two external dead-man
 alarms. Static asset requests are free and unlimited; the nightly cron and
@@ -158,10 +162,11 @@ daytime extra builds do not make the snapshot fresher. A missed night pages
 the same morning (6 h freshness grace, same class as the other always-on daily
 Workers).
 
-`/log` is the forensic channel for a failed generate: `GET /api/v3/checks/<uuid>/pings/<n>/body`.
+`/log` is the forensic channel for failed runs: `GET /api/v3/checks/<uuid>/pings/<n>/body`.
 A bodiless ping answers `404` with an HTML page — that is the API saying "no body",
-not a fault. The Worker's breadcrumb is a GET and always reads that way; only
-`scripts/notify-failure.mjs` attaches a body.
+not a fault. The Worker's queued-build breadcrumb is a bodiless GET; scheduler
+deploy-hook failures (after retries exhaust) and `scripts/notify-failure.mjs`
+POST a sanitized diagnostic body.
 
 Two Healthchecks.io checks implement this, with deliberately different jobs.
 
@@ -241,15 +246,18 @@ from "the scraper is broken" rather than repeatedly retrying a deterministic
 rejection.
 
 One failure class produces no `/log` body at all: a build killed at Cloudflare's
-platform layer before any repository command runs. Observed 2026-09-03 12:23 UTC
-as `Build initialization failed: unable to verify Worker`, outcome `terminated`
-after five minutes. Both `||` reporting branches live inside the build container,
-so such a slot leaves only a bodiless freshness `/log` next to its heartbeat
-success and no new deployment. That shape — heartbeat UP, bodiless `/log`, no
-deployment — means read the Workers Builds record: the build UUID is the pings'
-`rid`, and `GET /accounts/<account>/builds/builds/<rid>` (plus its `/logs`
-endpoint) carries the platform's own failure line. The build list is the third
-evidence source, after the two ping streams.
+platform layer before any repository command runs (`running_on: null`, outcome
+`terminated` during initialization). Both `||` reporting branches live inside
+the build container, and Workers Builds event subscriptions do not necessarily
+emit `build.started`/`build.failed` when initialization dies before the build
+runs. That shape — heartbeat UP, bodiless `/log` carrying `rid`, no new
+deployment — means inspect the Workers Builds record directly: the build UUID
+is the pings' `rid`, and `GET /accounts/<account>/builds/builds/<rid>` (plus
+its `/logs` endpoint) carries the platform's own failure line. To recover a
+healthy commit after a platform-terminated build, trigger a fresh Workers Build
+(a push to `main`, the `daily-refresh` deploy hook, or a dashboard retry) so
+`npm run deploy:production` deploys and sends the genuine freshness success
+ping; local `npm run deploy` does not send freshness success.
 
 Useful checks:
 

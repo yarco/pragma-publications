@@ -16,7 +16,8 @@ import {
     clearFailureReport,
     boundText
 } from '../lib/failure-report.mjs';
-import { FAILURE_STAGES, MONITOR_PING_TIMEOUT_MS } from '../lib/config.mjs';
+import { sendHealthchecksPing } from '../lib/healthchecks-ping.mjs';
+import { FAILURE_STAGES } from '../lib/config.mjs';
 
 const VALID_STAGES = new Set(Object.values(FAILURE_STAGES));
 
@@ -57,22 +58,15 @@ async function main() {
 
     try {
         // POST, not GET: a GET cannot carry the cause chain as a body.
-        // Bounded, for the same reason the success ping is.
-        const response = await fetch(url, {
+        // Bounded with transient retries, for the same reason the success ping is.
+        await sendHealthchecksPing(url, {
             method: 'POST',
             headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-            body,
-            signal: AbortSignal.timeout(MONITOR_PING_TIMEOUT_MS)
+            body
         });
-        if (!response.ok) {
-            throw new Error(`Healthchecks.io returned HTTP ${response.status}`);
-        }
         console.error(`[failure] reported ${stage} failure to the monitor log`);
     } catch (error) {
-        const reason = error.name === 'TimeoutError'
-            ? `timed out after ${MONITOR_PING_TIMEOUT_MS}ms`
-            : error.message;
-        console.error(`[failure] could not report failure: ${reason}`);
+        console.error(`[failure] could not report failure: ${error.message}`);
     }
 
     // The run is over either way; do not leave a report for the next one.

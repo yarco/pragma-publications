@@ -5,6 +5,7 @@ import { writeFailureReport, buildFailureReport } from "../lib/failure-report.mj
 import { FAILURE_STAGES } from "../lib/config.mjs";
 
 const productionBranch = "main";
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 
 function git(...args) {
   return execFileSync("git", args, {
@@ -23,9 +24,19 @@ async function main() {
     throw new Error("Could not determine branch (WORKERS_CI_BRANCH is empty or symbolic-ref failed)");
   }
 
-  const head = isCI ? process.env.WORKERS_CI_COMMIT_SHA : git("rev-parse", "HEAD");
-  if (!head) {
-    throw new Error("Could not determine HEAD (WORKERS_CI_COMMIT_SHA is empty or rev-parse failed)");
+  // Deploy-hook builds pass the branch name ("main") in WORKERS_CI_COMMIT_SHA
+  // rather than a commit hash, while HEAD in the cloned checkout always
+  // resolves to the exact 40-char commit SHA.
+  const head = git("rev-parse", "HEAD");
+  if (!COMMIT_SHA_RE.test(head)) {
+    throw new Error(`Could not determine Git commit SHA (HEAD resolved to ${head || "empty"})`);
+  }
+
+  if (isCI) {
+    const ciCommit = process.env.WORKERS_CI_COMMIT_SHA?.trim();
+    if (ciCommit && COMMIT_SHA_RE.test(ciCommit) && ciCommit.toLowerCase() !== head.toLowerCase()) {
+      throw new Error(`refusing mismatched CI checkout: WORKERS_CI_COMMIT_SHA ${ciCommit} != HEAD ${head}`);
+    }
   }
 
   const status = git("status", "--porcelain", "--untracked-files=all");

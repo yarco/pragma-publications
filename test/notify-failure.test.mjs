@@ -169,3 +169,30 @@ test('the report is cleared after reporting so a later stage cannot inherit it',
 
     await assert.rejects(fs.access(reportPath), /ENOENT/);
 });
+
+test('REGRESSION: failure notifier retries a transient 503 on /log', async t => {
+    let attempts = 0;
+    const urls = [];
+    const server = http.createServer((request, response) => {
+        attempts += 1;
+        urls.push(request.url);
+        request.resume();
+        request.on('end', () => {
+            response.writeHead(attempts === 1 ? 503 : 200).end(attempts === 1 ? 'unavailable' : 'OK');
+        });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    t.after(() => fs.rm(reportPath, { force: true }));
+
+    const { port } = server.address();
+    const result = await runNotifier({
+        HEALTHCHECKS_PING_URL: `http://127.0.0.1:${port}/check`,
+        WORKERS_CI_BUILD_UUID: 'build-retry'
+    }, ['build']);
+
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(attempts, 2);
+    assert.deepEqual(urls, ['/check/log?rid=build-retry', '/check/log?rid=build-retry']);
+    assert.match(result.stderr, /reported build failure/);
+});
